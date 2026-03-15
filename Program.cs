@@ -3,12 +3,17 @@ using System.Text;
 using System.Text.Json;
 using Google.Apis.Auth.OAuth2;
 
+// Default region for Vertex AI when caller does not provide --location.
 const string DefaultLocation = "us-central1";
+// Gemini model used for receipt extraction.
 const string ModelName = "gemini-2.5-flash";
+// Folder where .txt extraction results are saved.
 const string OutputDirectory = "output";
 
+// Parse CLI arguments once at startup.
 var cliArgs = ParseArgs(args);
 
+// Validate required local files before making any network call.
 if (!File.Exists(cliArgs.CredentialsPath))
 {
     throw new ArgumentException($"Credentials file not found: {cliArgs.CredentialsPath}");
@@ -19,14 +24,19 @@ if (!File.Exists(cliArgs.ImagePath))
     throw new ArgumentException($"Image file not found: {cliArgs.ImagePath}");
 }
 
+// Convert to absolute path to avoid path ambiguity when scripts change working directory.
 var credentialsAbsolutePath = Path.GetFullPath(cliArgs.CredentialsPath);
+// Set ADC path so Google libraries and tools can detect the credential source.
 Environment.SetEnvironmentVariable("GOOGLE_APPLICATION_CREDENTIALS", credentialsAbsolutePath);
 
+// Read image bytes and infer MIME type used by Gemini inlineData.
 var imageAbsolutePath = Path.GetFullPath(cliArgs.ImagePath);
 var imageBytes = await File.ReadAllBytesAsync(imageAbsolutePath);
 var mimeType = ResolveMimeType(imageAbsolutePath);
 
+// Request OAuth2 access token using service account credentials.
 var accessToken = await GetAccessTokenAsync(credentialsAbsolutePath);
+// Prompt is intentionally strict to force raw JSON output only.
 var prompt = """
              You are an information extraction engine.
              Extract data from the provided Thai receipt image.
@@ -58,6 +68,7 @@ var prompt = """
              - Keep keys exactly as specified.
              """;
 
+// Submit prompt + image to Vertex AI Gemini endpoint.
 var responseJson = await CallGeminiAsync(
     cliArgs.ProjectId,
     cliArgs.Location,
@@ -66,8 +77,10 @@ var responseJson = await CallGeminiAsync(
     Convert.ToBase64String(imageBytes),
     mimeType);
 
+// Print token usage for monitoring and cost awareness.
 PrintTokenUsage(responseJson);
 
+// Extract model text from candidates and attempt schema mapping.
 var rawJson = ExtractModelText(responseJson).Trim();
 ReceiptData? receiptData = null;
 
@@ -80,9 +93,10 @@ try
 }
 catch
 {
-    // Keep receiptData as null and continue exporting raw response.
+    // If JSON mapping fails, keep raw model output and still export it for debugging.
 }
 
+// Always print and export result, even when schema parsing failed.
 PrintReceiptData(receiptData, rawJson);
 await ExportResultAsTextFile(receiptData, rawJson);
 
@@ -90,11 +104,13 @@ return;
 
 static CliArgs ParseArgs(string[] args)
 {
+    // Supported format: --key=value
     var projectId = GetArgValue(args, "projectId");
     var location = GetArgValue(args, "location");
     var imagePath = GetArgValue(args, "imagePath");
     var credentialsPath = GetArgValue(args, "credentialsPath");
 
+    // projectId, imagePath, and credentialsPath are mandatory.
     if (string.IsNullOrWhiteSpace(projectId) || string.IsNullOrWhiteSpace(imagePath) || string.IsNullOrWhiteSpace(credentialsPath))
     {
         throw new ArgumentException(
@@ -105,6 +121,7 @@ static CliArgs ParseArgs(string[] args)
             """);
     }
 
+    // Use default location when --location is omitted.
     return new CliArgs(
         projectId,
         string.IsNullOrWhiteSpace(location) ? DefaultLocation : location,
@@ -114,6 +131,7 @@ static CliArgs ParseArgs(string[] args)
 
 static string? GetArgValue(string[] args, string name)
 {
+    // Minimal parser: exact prefix match for --name=
     var prefix = $"--{name}=";
     foreach (var arg in args)
     {
@@ -128,6 +146,7 @@ static string? GetArgValue(string[] args, string name)
 
 static string ResolveMimeType(string imagePath)
 {
+    // Extension-based MIME mapping used by Gemini inlineData payload.
     var extension = Path.GetExtension(imagePath).ToLowerInvariant();
     return extension switch
     {
@@ -141,10 +160,12 @@ static string ResolveMimeType(string imagePath)
 
 static async Task<string> GetAccessTokenAsync(string credentialsPath)
 {
+    // Read service account JSON and scope it to Cloud Platform.
     var credential = GoogleCredential
         .FromFile(credentialsPath)
         .CreateScoped("https://www.googleapis.com/auth/cloud-platform");
 
+    // Exchange credential for bearer token used in Authorization header.
     var token = await credential.UnderlyingCredential.GetAccessTokenForRequestAsync();
     if (string.IsNullOrWhiteSpace(token))
     {
@@ -162,9 +183,11 @@ static async Task<string> CallGeminiAsync(
     string imageBase64,
     string mimeType)
 {
+    // REST endpoint for Vertex AI publisher model inference.
     var endpoint =
         $"https://{location}-aiplatform.googleapis.com/v1/projects/{projectId}/locations/{location}/publishers/google/models/{ModelName}:generateContent";
 
+    // Multimodal request: text prompt + base64 image bytes.
     var requestBody = new
     {
         contents = new[]
@@ -188,8 +211,10 @@ static async Task<string> CallGeminiAsync(
         }
     };
 
+    // Serialize request object to JSON body.
     var payload = JsonSerializer.Serialize(requestBody);
 
+    // Build authenticated POST request.
     using var httpClient = new HttpClient();
     using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
     {
@@ -202,6 +227,7 @@ static async Task<string> CallGeminiAsync(
     var content = await response.Content.ReadAsStringAsync();
     if (!response.IsSuccessStatusCode)
     {
+        // Bubble up detailed API error payload for troubleshooting.
         throw new InvalidOperationException(
             $"Vertex AI request failed ({(int)response.StatusCode} {response.ReasonPhrase}): {content}");
     }
@@ -211,6 +237,7 @@ static async Task<string> CallGeminiAsync(
 
 static string ExtractModelText(string responseJson)
 {
+    // Parse the raw API response and navigate to candidates[].content.parts[].text
     using var document = JsonDocument.Parse(responseJson);
     var root = document.RootElement;
 
@@ -221,6 +248,7 @@ static string ExtractModelText(string responseJson)
 
     foreach (var candidate in candidates.EnumerateArray())
     {
+        // Skip malformed candidates safely and continue searching.
         if (!candidate.TryGetProperty("content", out var content) || content.ValueKind != JsonValueKind.Object)
         {
             continue;
@@ -233,6 +261,7 @@ static string ExtractModelText(string responseJson)
 
         foreach (var part in parts.EnumerateArray())
         {
+            // Return first non-empty text part as model output.
             if (part.TryGetProperty("text", out var textElement))
             {
                 var text = textElement.GetString();
@@ -249,6 +278,7 @@ static string ExtractModelText(string responseJson)
 
 static void PrintTokenUsage(string responseJson)
 {
+    // usageMetadata may be absent depending on API behavior/settings.
     using var document = JsonDocument.Parse(responseJson);
     if (!document.RootElement.TryGetProperty("usageMetadata", out var usageMetadata) || usageMetadata.ValueKind != JsonValueKind.Object)
     {
@@ -260,6 +290,7 @@ static void PrintTokenUsage(string responseJson)
     var candidateTokens = usageMetadata.TryGetProperty("candidatesTokenCount", out var candidates) ? candidates.GetInt32() : 0;
     var totalTokens = usageMetadata.TryGetProperty("totalTokenCount", out var total) ? total.GetInt32() : 0;
 
+    // Console output for quick run-time observability.
     Console.WriteLine("=== Token Usage ===");
     Console.WriteLine($"Input (Prompt) Tokens: {promptTokens}");
     Console.WriteLine($"Output (Candidates) Tokens: {candidateTokens}");
@@ -268,6 +299,7 @@ static void PrintTokenUsage(string responseJson)
 
 static void PrintReceiptData(ReceiptData? receiptData, string rawJson)
 {
+    // If schema parse failed, print raw model text so caller can inspect it.
     if (receiptData is null)
     {
         Console.WriteLine("Model response was not valid JSON for ReceiptData.");
@@ -285,6 +317,7 @@ static void PrintReceiptData(ReceiptData? receiptData, string rawJson)
     var items = receiptData.LineItems ?? new List<LineItem>();
     Console.WriteLine($"Line Items    : {items.Count}");
 
+    // Display each product line in a readable block.
     for (var i = 0; i < items.Count; i++)
     {
         var item = items[i];
@@ -297,19 +330,23 @@ static void PrintReceiptData(ReceiptData? receiptData, string rawJson)
 
     Console.WriteLine();
     Console.WriteLine("Parsed JSON (pretty):");
+    // Pretty JSON helps compare model output with mapped object quickly.
     Console.WriteLine(JsonSerializer.Serialize(receiptData, new JsonSerializerOptions { WriteIndented = true }));
 }
 
 static async Task ExportResultAsTextFile(ReceiptData? receiptData, string rawJson)
 {
+    // Build file name parts with fallbacks when fields are missing.
     var storeName = !string.IsNullOrWhiteSpace(receiptData?.StoreName) ? receiptData.StoreName! : "UNKNOWN_STORE";
     var receiptNo = !string.IsNullOrWhiteSpace(receiptData?.ReceiptNumber) ? receiptData.ReceiptNumber! : "UNKNOWN_RECEIPT";
     var dateTime = DateTime.Now.ToString("yyyyMMddHHmmss");
 
+    // Ensure output directory exists for first-time runs.
     Directory.CreateDirectory(OutputDirectory);
     var fileName = $"{SanitizeFileNamePart(storeName)}_{dateTime}_{SanitizeFileNamePart(receiptNo)}.txt";
     var outputPath = Path.Combine(OutputDirectory, fileName);
 
+    // Compose export content similar to console summary.
     var builder = new StringBuilder();
     builder.AppendLine("==== Extracted Receipt Data ====");
 
@@ -326,6 +363,7 @@ static async Task ExportResultAsTextFile(ReceiptData? receiptData, string rawJso
         builder.AppendLine($"Date          : {receiptData.Date}");
         builder.AppendLine($"Total Amount  : {receiptData.TotalAmount}");
 
+        // Write all line items in deterministic order.
         var items = receiptData.LineItems ?? new List<LineItem>();
         builder.AppendLine($"Line Items    : {items.Count}");
         for (var i = 0; i < items.Count; i++)
@@ -343,19 +381,23 @@ static async Task ExportResultAsTextFile(ReceiptData? receiptData, string rawJso
         builder.AppendLine(JsonSerializer.Serialize(receiptData, new JsonSerializerOptions { WriteIndented = true }));
     }
 
+    // Persist UTF-8 text file and print absolute destination path.
     await File.WriteAllTextAsync(outputPath, builder.ToString(), Encoding.UTF8);
     Console.WriteLine($"Exported result file: {Path.GetFullPath(outputPath)}");
 }
 
 static string SanitizeFileNamePart(string value)
 {
+    // Replace OS-invalid filename characters to avoid write failures.
     var invalidChars = Path.GetInvalidFileNameChars();
     var normalized = new string(value.Select(ch => invalidChars.Contains(ch) ? '_' : ch).ToArray()).Trim();
     return string.IsNullOrWhiteSpace(normalized) ? "UNKNOWN" : normalized;
 }
 
+// Immutable container for command-line values after validation.
 internal sealed record CliArgs(string ProjectId, string Location, string ImagePath, string CredentialsPath);
 
+// Root schema expected from Gemini output.
 internal sealed class ReceiptData
 {
     public string? StoreName { get; set; }
@@ -365,6 +407,7 @@ internal sealed class ReceiptData
     public List<LineItem>? LineItems { get; set; }
 }
 
+// Per-item schema from the receipt line items array.
 internal sealed class LineItem
 {
     public string? ProductName { get; set; }
